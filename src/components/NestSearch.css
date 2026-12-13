@@ -1,0 +1,94 @@
+.app-header.app-header-search {
+    width: min(calc(100% - 1.5rem), 28rem);
+    padding: 0.25rem 0.45rem 0.25rem 0.25rem;
+}
+
+.nest-search { width: 100%; }
+
+.nest-search-form {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+}
+
+.nest-search-form input {
+    flex: 1;
+    min-width: 0;
+    height: 2.75rem;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text-main);
+    font: inherit;
+}
+
+.nest-search-form button, .nest-search-result {
+    min-height: 2.75rem;
+    border-radius: var(--radius-md);
+}
+
+.nest-search-icon {
+    display: grid;
+    place-items: center;
+    min-width: 2.75rem;
+    color: var(--text-muted);
+    flex: none;
+}
+
+.nest-search-submit {
+    flex: none;
+    padding-inline: 0.55rem;
+    background: var(--bg-color);
+    color: var(--primary-hover);
+    font-weight: 600;
+}
+
+.nest-search-submit:disabled {
+    color: var(--text-muted);
+    cursor: default;
+}
+
+.nest-search-results {
+    position: absolute;
+    top: calc(100% + 0.25rem);
+    left: 0;
+    right: 0;
+    max-height: min(45dvh, 23rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.5rem;
+    color: var(--text-main);
+    background: var(--surface-color);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
+}
+
+.nest-search-results h2,
+.nest-search-message:not(:empty) {
+    padding: 0.35rem 0.45rem;
+    font-size: 0.85rem;
+}
+
+.nest-search-results ul { list-style: none; }
+.nest-search-results li + li { border-top: 1px solid var(--border-color); }
+
+.nest-search-result {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.6rem;
+    width: 100%;
+    padding: 0.45rem;
+    color: var(--text-main);
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+.nest-search-result:hover,
+.nest-search-icon:hover,
+.nest-search-submit:hover:not(:disabled) { background: var(--border-color); }
+.nest-search-result svg { color: var(--primary-hover); }
+.nest-search-result strong, .nest-search-result small { display: block; }
+.nest-search-result small, .nest-search-attribution { color: var(--text-muted); }
+.nest-search-attribution { display: inline-block; padding: 0.35rem 0.45rem; font-size: 0.75rem; }

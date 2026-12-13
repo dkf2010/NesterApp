@@ -1,7 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { latLng } from 'leaflet';
 import Map from './components/Map';
 import AddNestButton from './components/AddNestButton';
 import NestBottomSheet from './components/NestBottomSheet';
+import NestSearch from './components/NestSearch';
 import LoginScreen from './screens/LoginScreen';
 import ForgotPasswordScreen from './screens/ForgotPasswordScreen';
 import ResetPasswordScreen from './screens/ResetPasswordScreen';
@@ -13,20 +15,61 @@ import { subscribeSyncStatus } from './services/syncService';
 import { getCachedNests } from './services/db';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import SyncQueueModal from './components/SyncQueueModal';
-import { LogOut, KeyRound, Users, Egg, ScrollText, WifiOff, RefreshCw, CloudUpload, Settings } from 'lucide-react';
+import { LogOut, KeyRound, Users, Egg, ScrollText, WifiOff, RefreshCw, CloudUpload, Settings, Search } from 'lucide-react';
+import { getNestStatus } from './nestStatus';
 import './App.css';
 
-// We separate the actual app content from the provider wrapper so we can use useAuth hook
+const SEARCH_RADIUS_METERS = 2000;
+
 function MainApp() {
-  const { isAuthenticated, token, logout, user } = useAuth();
+  const { isAuthenticated } = useAuth();
+  const [showForgot, setShowForgot] = useState(false);
+  const resetToken = new URLSearchParams(window.location.search).get('reset_token');
+
+  useEffect(() => {
+    if (!showForgot || isAuthenticated) return;
+    const handleKeyDown = event => {
+      if (event.key === 'Escape') setShowForgot(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showForgot, isAuthenticated]);
+
+  if (!isAuthenticated && resetToken) {
+    return <ResetPasswordScreen token={resetToken} onBackToLogin={() => window.location.href = '/'} />;
+  }
+  if (!isAuthenticated && showForgot) {
+    return <ForgotPasswordScreen onBackToLogin={() => setShowForgot(false)} />;
+  }
+  if (!isAuthenticated) {
+    return <LoginScreen onForgotPassword={() => setShowForgot(true)} />;
+  }
+
+  return <AuthenticatedApp />;
+}
+
+function AuthenticatedApp() {
+  const { token, logout, user } = useAuth();
   const [nests, setNests] = useState([]);
   const [isAddingMode, setIsAddingMode] = useState(false);
   const [movingNest, setMovingNest] = useState(null);
   const [selectedNest, setSelectedNest] = useState(null);
   const [visibleNests, setVisibleNests] = useState([]);
+  const [searchPlace, setSearchPlace] = useState(null);
+  const [mapFocus, setMapFocus] = useState(null);
+  const nearbyNests = useMemo(() => {
+    if (!searchPlace) return [];
+    const center = latLng(searchPlace.lat, searchPlace.lng);
+    return nests
+      .filter(nest => !nest.isLoading)
+      .map(nest => ({ nest, distance: center.distanceTo([nest.lat, nest.lng]) }))
+      .filter(({ distance }) => distance <= SEARCH_RADIUS_METERS)
+      .sort((a, b) => a.distance - b.distance);
+  }, [nests, searchPlace]);
+  const mapNests = useMemo(() =>
+    searchPlace ? [...nearbyNests.map(({ nest }) => nest), ...nests.filter(nest => nest.isLoading)] : nests,
+  [searchPlace, nearbyNests, nests]);
 
-  // Auth & UI Screen State
-  const [showForgot, setShowForgot] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [showUserManagement, setShowUserManagement] = useState(false);
   const [showAdminLogs, setShowAdminLogs] = useState(false);
@@ -34,12 +77,13 @@ function MainApp() {
   const [showQueueModal, setShowQueueModal] = useState(false);
   const [queueModalTab, setQueueModalTab] = useState('settings');
   const [syncStatus, setSyncStatus] = useState({ isSyncing: false, pendingCount: 0, isOnline: navigator.onLine });
+  const [showSearch, setShowSearch] = useState(false);
+  const searchButton = useRef(null);
 
   // Helper to refresh data from server
   const refreshNests = async () => {
-    if (!isAuthenticated) return;
     const data = await loadNests(token);
-    setNests(data);
+    if (data) setNests(data);
   };
 
   // Subscribe to offline/sync status
@@ -49,7 +93,9 @@ function MainApp() {
     });
 
     const handleSyncCompleted = () => {
-      refreshNests();
+      loadNests(token).then(data => {
+        if (data) setNests(data);
+      });
     };
     window.addEventListener('sync:completed', handleSyncCompleted);
 
@@ -57,25 +103,15 @@ function MainApp() {
       unsubscribe();
       window.removeEventListener('sync:completed', handleSyncCompleted);
     };
-  }, [isAuthenticated, token]);
-
-  // Check for reset token in URL
-  const urlParams = new URLSearchParams(window.location.search);
-  const resetToken = urlParams.get('reset_token');
+  }, [token]);
 
   useEffect(() => {
-    let isMounted = true;
-    if (isAuthenticated) {
-      loadNests(token).then((data) => {
-        if (isMounted && data) {
-          setNests(data);
-        }
-      });
-    }
-    return () => {
-      isMounted = false;
-    };
-  }, [isAuthenticated, token]);
+    let active = true;
+    loadNests(token).then(data => {
+      if (active && data) setNests(data);
+    });
+    return () => { active = false; };
+  }, [token]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -87,7 +123,6 @@ function MainApp() {
         if (showAdminLogs) setShowAdminLogs(false);
         if (showUserManagement) setShowUserManagement(false);
         if (showChangePassword) setShowChangePassword(false);
-        if (showForgot) setShowForgot(false);
         if (isAddingMode) setIsAddingMode(false);
         if (movingNest) setMovingNest(null);
       }
@@ -95,7 +130,7 @@ function MainApp() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showQueueModal, showStats, selectedNest, showAdminLogs, showUserManagement, showChangePassword, showForgot, isAddingMode, movingNest]);
+  }, [showQueueModal, showStats, selectedNest, showAdminLogs, showUserManagement, showChangePassword, isAddingMode, movingNest]);
 
   // Calculate eggs swapped today for visible nests
   const todayStr = new Date().toLocaleDateString('de-DE');
@@ -128,14 +163,7 @@ function MainApp() {
         return;
       }
 
-      const statusLog = nest.logs.find(log =>
-        !log.action.startsWith('Name geändert zu') &&
-        !log.action.startsWith('Nest angelegt') &&
-        !log.action.startsWith('Foto hinzugefügt') &&
-        !log.action.startsWith('Foto gelöscht')
-      );
-
-      const action = statusLog ? statusLog.action : 'Neues Nest';
+      const action = getNestStatus(nest);
 
       if (action.startsWith('Taubeneier gegen Kunststoffeier getauscht')) {
         const match = action.match(/\((\d+) Ei(?:er)?\)/);
@@ -164,20 +192,6 @@ function MainApp() {
   };
   const statusCounts = countVisibleNestsByStatus();
 
-  // Handle Unauthenticated State Routing
-  if (!isAuthenticated && resetToken) {
-    return <ResetPasswordScreen token={resetToken} onBackToLogin={() => window.location.href = '/'} />;
-  }
-
-  if (!isAuthenticated && showForgot) {
-    return <ForgotPasswordScreen onBackToLogin={() => setShowForgot(false)} />;
-  }
-
-  if (!isAuthenticated) {
-    return <LoginScreen onForgotPassword={() => setShowForgot(true)} />;
-  }
-
-  // --- Authenticated App Flow ---
 
   const handleToggleAddMode = () => {
     if (movingNest) {
@@ -268,107 +282,160 @@ function MainApp() {
     setIsAddingMode(false);
   };
 
+  const handleNestSelect = (nest) => {
+    setSelectedNest(nest);
+    setIsAddingMode(false);
+    setMovingNest(null);
+  };
+
+  const handleSearchNestSelect = (nest) => {
+    handleNestSelect(nest);
+    setMapFocus({ lat: nest.lat, lng: nest.lng });
+  };
+
+  const handleSearchPlaceChange = (place) => {
+    setSearchPlace(place);
+    if (place) {
+      handleNestSelect(null);
+      setMapFocus({ lat: place.lat, lng: place.lng, radius: SEARCH_RADIUS_METERS });
+    } else {
+      setMapFocus(null);
+    }
+  };
+
+  const openSearch = () => {
+    setShowStats(false);
+    setShowQueueModal(false);
+    setShowChangePassword(false);
+    setShowUserManagement(false);
+    setShowAdminLogs(false);
+    setIsAddingMode(false);
+    setMovingNest(null);
+    setShowSearch(true);
+  };
+
+  const closeSearch = () => {
+    if (searchPlace) handleSearchPlaceChange(null);
+    setShowSearch(false);
+    requestAnimationFrame(() => searchButton.current?.focus());
+  };
+
   return (
     <div className="app-container">
-      <header className="app-header glass">
-        <div style={{ display: 'flex', gap: '0.5rem' }}>
-          {user?.is_admin && (
-            <>
+      <header className={`app-header glass${showSearch ? ' app-header-search' : ''}`}>
+        {showSearch ? (
+          <NestSearch
+            nests={nests}
+            nearbyNests={nearbyNests}
+            place={searchPlace}
+            radius={SEARCH_RADIUS_METERS}
+            onPlaceChange={handleSearchPlaceChange}
+            onNestSelect={handleSearchNestSelect}
+            onClose={closeSearch}
+          />
+        ) : (
+          <>
+            <div className="app-header-tools">
+              {user?.is_admin && (
+                <>
+                  <button
+                    className="app-header-button"
+                    onClick={() => {
+                      setShowChangePassword(false);
+                      setShowUserManagement(!showUserManagement);
+                      setShowAdminLogs(false);
+                    }}
+                    aria-label="Benutzerverwaltung"
+                  >
+                    <Users size={20} />
+                  </button>
+                  <button
+                    className="app-header-button"
+                    onClick={() => {
+                      setShowChangePassword(false);
+                      setShowUserManagement(false);
+                      setShowAdminLogs(!showAdminLogs);
+                    }}
+                    aria-label="App-Logs"
+                  >
+                    <ScrollText size={20} />
+                  </button>
+                </>
+              )}
               <button
-                className="logout-button"
+                className="app-header-button"
                 onClick={() => {
-                  setShowChangePassword(false);
-                  setShowUserManagement(!showUserManagement);
-                  setShowAdminLogs(false);
-                }}
-                aria-label="Benutzerverwaltung"
-                style={{ padding: '0.5rem' }}
-              >
-                <Users size={20} />
-              </button>
-              <button
-                className="logout-button"
-                onClick={() => {
-                  setShowChangePassword(false);
                   setShowUserManagement(false);
-                  setShowAdminLogs(!showAdminLogs);
+                  setShowChangePassword(!showChangePassword);
                 }}
-                aria-label="App-Logs"
-                style={{ padding: '0.5rem' }}
+                aria-label="Passwort ändern"
               >
-                <ScrollText size={20} />
+                <KeyRound size={20} />
               </button>
-            </>
-          )}
-          <button
-            className="logout-button"
-            onClick={() => {
-              setShowUserManagement(false);
-              setShowChangePassword(!showChangePassword);
-            }}
-            aria-label="Passwort ändern"
-            style={{ padding: '0.5rem' }}
-          >
-            <KeyRound size={20} />
-          </button>
-          <button
-            className="logout-button"
-            onClick={() => {
-              setQueueModalTab('settings');
-              setShowQueueModal(true);
-            }}
-            aria-label="Einstellungen & Lokaler Speicher"
-            title="Einstellungen, Speicher & Warteschlange"
-            style={{ padding: '0.5rem' }}
-          >
-            <Settings size={20} />
-          </button>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flex: 1, justifyContent: 'center' }}>
-          <h1 onClick={() => setShowStats(!showStats)} style={{ cursor: 'pointer', margin: 0 }}>NesterApp</h1>
-          {!syncStatus.isOnline && (
-            <button
-              className="sync-badge offline"
-              onClick={() => {
-                setQueueModalTab('queue');
-                setShowQueueModal(true);
-              }}
-              title="Offline: Warteschlange ansehen"
-            >
-              <WifiOff size={14} />
-              {syncStatus.pendingCount > 0 ? `${syncStatus.pendingCount}` : ''}
-            </button>
-          )}
-          {syncStatus.isOnline && syncStatus.isSyncing && (
-            <button
-              className="sync-badge syncing"
-              onClick={() => {
-                setQueueModalTab('queue');
-                setShowQueueModal(true);
-              }}
-              title="Synchronisiere: Warteschlange ansehen"
-            >
-              <RefreshCw size={14} className="spin-icon" />
-              {syncStatus.pendingCount > 0 ? `${syncStatus.pendingCount}` : ''}
-            </button>
-          )}
-          {syncStatus.isOnline && !syncStatus.isSyncing && syncStatus.pendingCount > 0 && (
-            <button
-              className="sync-badge pending"
-              onClick={() => {
-                setQueueModalTab('queue');
-                setShowQueueModal(true);
-              }}
-              title="Warteschlange ansehen und verwalten"
-            >
-              <CloudUpload size={14} />
-              {syncStatus.pendingCount}
-            </button>
-          )}
-        </div>
-        <button className="logout-button" onClick={logout} aria-label="Abmelden" style={{ padding: '0.5rem' }}>
-          <LogOut size={20} />
-        </button>
+              <button
+                className="app-header-button"
+                onClick={() => {
+                  setQueueModalTab('settings');
+                  setShowQueueModal(true);
+                }}
+                aria-label="Einstellungen & Lokaler Speicher"
+                title="Einstellungen, Speicher & Warteschlange"
+              >
+                <Settings size={20} />
+              </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flex: 1, justifyContent: 'center' }}>
+              <h1 onClick={() => setShowStats(!showStats)} style={{ cursor: 'pointer', margin: 0 }}>NesterApp</h1>
+              {!syncStatus.isOnline && (
+                <button
+                  className="sync-badge offline"
+                  onClick={() => {
+                    setQueueModalTab('queue');
+                    setShowQueueModal(true);
+                  }}
+                  title="Offline: Warteschlange ansehen"
+                >
+                  <WifiOff size={14} />
+                  {syncStatus.pendingCount > 0 ? `${syncStatus.pendingCount}` : ''}
+                </button>
+              )}
+              {syncStatus.isOnline && syncStatus.isSyncing && (
+                <button
+                  className="sync-badge syncing"
+                  onClick={() => {
+                    setQueueModalTab('queue');
+                    setShowQueueModal(true);
+                  }}
+                  title="Synchronisiere: Warteschlange ansehen"
+                >
+                  <RefreshCw size={14} className="spin-icon" />
+                  {syncStatus.pendingCount > 0 ? `${syncStatus.pendingCount}` : ''}
+                </button>
+              )}
+              {syncStatus.isOnline && !syncStatus.isSyncing && syncStatus.pendingCount > 0 && (
+                <button
+                  className="sync-badge pending"
+                  onClick={() => {
+                    setQueueModalTab('queue');
+                    setShowQueueModal(true);
+                  }}
+                  title="Warteschlange ansehen und verwalten"
+                >
+                  <CloudUpload size={14} />
+                  {syncStatus.pendingCount}
+                </button>
+              )}
+            </div>
+            <div className="app-header-tools">
+              <button ref={searchButton} className="app-header-button" onClick={openSearch} aria-label="Suche öffnen">
+                <Search size={20} />
+              </button>
+              <button className="app-header-button" onClick={logout} aria-label="Abmelden">
+                <LogOut size={20} />
+              </button>
+            </div>
+          </>
+        )}
       </header>
 
       {showQueueModal && (
@@ -484,12 +551,11 @@ function MainApp() {
 
       <div className="map-wrapper">
         <Map
-          nests={nests}
-          onNestSelect={(nest) => {
-            setSelectedNest(nest);
-            setIsAddingMode(false);
-            setMovingNest(null);
-          }}
+          nests={mapNests}
+          focus={mapFocus}
+          searchPlace={searchPlace}
+          searchRadius={SEARCH_RADIUS_METERS}
+          onNestSelect={handleNestSelect}
           onMapClick={handleMapClick}
           onVisibleNestsChange={setVisibleNests}
         />

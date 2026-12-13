@@ -5,6 +5,7 @@ import maplibreglWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { LocateFixed, Layers } from 'lucide-react';
 import { fetchIndoorGeoJson, INDOOR_MIN_ZOOM, ensureHamburgIndoorDataLoaded } from '../services/indoorService';
 import { scheduleOverpassPreload } from '../services/overpassPreloadService';
+import { getNestStatus } from '../nestStatus';
 
 // Configure Web Worker URL for Vite
 maplibregl.setWorkerUrl(maplibreglWorkerUrl);
@@ -17,16 +18,7 @@ const DEFAULT_CENTER = [9.9937, 53.5511];
 
 // Map colors to nest actions
 const getMarkerColor = (nest) => {
-    if (!nest.logs || nest.logs.length === 0) return '#3b82f6'; // Blue for new nest
-
-    const statusLog = nest.logs.find(log =>
-        !log.action.startsWith('Name geändert zu') &&
-        !log.action.startsWith('Nest angelegt') &&
-        !log.action.startsWith('Foto hinzugefügt') &&
-        !log.action.startsWith('Foto gelöscht')
-    );
-
-    const latestAction = statusLog ? statusLog.action : 'Neues Nest';
+    const latestAction = getNestStatus(nest);
 
     if (latestAction.startsWith('Taubeneier gegen Kunststoffeier getauscht')) return '#22c55e'; // Green
     if (latestAction.startsWith('Kunststoffeier werden bebrütet')) return '#eab308'; // Yellow
@@ -55,6 +47,119 @@ const createMarkerElement = (color, isLoading = false) => {
     el.style.cursor = 'pointer';
     el.innerHTML = getMarkerSvgHtml(color, isLoading);
     return el;
+};
+
+// Build GeoJSON for search radius circle and center marker
+const createSearchCircleGeoJson = (lng, lat, radiusMeters, points = 64) => {
+    const coords = [];
+    const earthRadius = 6378137;
+    const latRad = (lat * Math.PI) / 180;
+    for (let i = 0; i <= points; i++) {
+        const angle = (i * 2 * Math.PI) / points;
+        const dLat = (radiusMeters * Math.sin(angle)) / earthRadius;
+        const dLng = (radiusMeters * Math.cos(angle)) / (earthRadius * Math.cos(latRad));
+        coords.push([lng + (dLng * 180) / Math.PI, lat + (dLat * 180) / Math.PI]);
+    }
+    return {
+        type: 'FeatureCollection',
+        features: [
+            {
+                type: 'Feature',
+                geometry: { type: 'Polygon', coordinates: [coords] },
+                properties: { kind: 'radius' }
+            },
+            {
+                type: 'Feature',
+                geometry: { type: 'Point', coordinates: [lng, lat] },
+                properties: { kind: 'center' }
+            }
+        ]
+    };
+};
+
+// Setup Search Radius & Center Overlay Layers
+const setupSearchOverlayLayers = (map) => {
+    if (!map.getSource('search-place-source')) {
+        map.addSource('search-place-source', {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] }
+        });
+    }
+
+    if (!map.getLayer('search-place-fill')) {
+        map.addLayer({
+            id: 'search-place-fill',
+            type: 'fill',
+            source: 'search-place-source',
+            filter: ['==', ['get', 'kind'], 'radius'],
+            paint: {
+                'fill-color': '#2563eb',
+                'fill-opacity': 0.06
+            }
+        });
+    }
+
+    if (!map.getLayer('search-place-outline')) {
+        map.addLayer({
+            id: 'search-place-outline',
+            type: 'line',
+            source: 'search-place-source',
+            filter: ['==', ['get', 'kind'], 'radius'],
+            paint: {
+                'line-color': '#2563eb',
+                'line-width': 2
+            }
+        });
+    }
+
+    if (!map.getLayer('search-place-center')) {
+        map.addLayer({
+            id: 'search-place-center',
+            type: 'circle',
+            source: 'search-place-source',
+            filter: ['==', ['get', 'kind'], 'center'],
+            paint: {
+                'circle-color': '#2563eb',
+                'circle-radius': 5,
+                'circle-opacity': 1
+            }
+        });
+    }
+};
+
+const updateSearchOverlay = (map, place, radius) => {
+    if (!map || !map.isStyleLoaded()) return;
+    setupSearchOverlayLayers(map);
+    const source = map.getSource('search-place-source');
+    if (!source) return;
+    if (place && radius) {
+        source.setData(createSearchCircleGeoJson(place.lng, place.lat, radius));
+    } else {
+        source.setData({ type: 'FeatureCollection', features: [] });
+    }
+};
+
+const applyMapFocus = (map, focus) => {
+    if (!map || !focus) return;
+    if (focus.radius) {
+        const latDelta = focus.radius / 111320;
+        const lngDelta = focus.radius / (111320 * Math.cos((focus.lat * Math.PI) / 180));
+        map.fitBounds(
+            [
+                [focus.lng - lngDelta, focus.lat - latDelta],
+                [focus.lng + lngDelta, focus.lat + latDelta]
+            ],
+            {
+                padding: { top: 120, bottom: 55, left: 16, right: 16 },
+                animate: false
+            }
+        );
+    } else {
+        map.jumpTo({
+            center: [focus.lng, focus.lat],
+            zoom: Math.max(map.getZoom(), 17)
+        });
+    }
 };
 
 // Setup Indoor GeoJSON Source & Layers
@@ -126,7 +231,7 @@ const setupIndoorLayers = (map) => {
     }
 };
 
-export default function MapView({ nests = [], onNestSelect, onMapClick, onVisibleNestsChange }) {
+export default function MapView({ nests = [], focus, searchPlace, searchRadius, onNestSelect, onMapClick, onVisibleNestsChange }) {
     const mapContainerRef = useRef(null);
     const mapRef = useRef(null);
     const markersRef = useRef(new Map());
@@ -152,13 +257,19 @@ export default function MapView({ nests = [], onNestSelect, onMapClick, onVisibl
     const onNestSelectRef = useRef(onNestSelect);
     const onVisibleNestsChangeRef = useRef(onVisibleNestsChange);
     const nestsRef = useRef(nests);
+    const focusRef = useRef(focus);
+    const searchPlaceRef = useRef(searchPlace);
+    const searchRadiusRef = useRef(searchRadius);
 
-    // Keep callbacks and nests ref updated
+    // Keep callbacks and refs updated
     useEffect(() => {
         onMapClickRef.current = onMapClick;
         onNestSelectRef.current = onNestSelect;
         onVisibleNestsChangeRef.current = onVisibleNestsChange;
         nestsRef.current = nests;
+        focusRef.current = focus;
+        searchPlaceRef.current = searchPlace;
+        searchRadiusRef.current = searchRadius;
     });
 
     // Helper to calculate & notify visible nests
@@ -252,6 +363,9 @@ export default function MapView({ nests = [], onNestSelect, onMapClick, onVisibl
             updateVisibleNests();
             scheduleOverpassPreload(map, true);
             setupIndoorLayers(map);
+            setupSearchOverlayLayers(map);
+            updateSearchOverlay(map, searchPlaceRef.current, searchRadiusRef.current);
+            applyMapFocus(map, focusRef.current);
             setCurrentZoom(map.getZoom());
 
             const layers = map.getStyle().layers || [];
@@ -336,10 +450,12 @@ export default function MapView({ nests = [], onNestSelect, onMapClick, onVisibl
                 }
 
                 if (!hasInitialCenteredRef.current) {
-                    mapRef.current.setCenter([longitude, latitude]);
-                    mapRef.current.setZoom(15);
+                    if (!focusRef.current) {
+                        mapRef.current.setCenter([longitude, latitude]);
+                        mapRef.current.setZoom(15);
+                        scheduleOverpassPreload(mapRef.current, true);
+                    }
                     hasInitialCenteredRef.current = true;
-                    scheduleOverpassPreload(mapRef.current, true);
                 }
             },
             (err) => {
@@ -405,6 +521,15 @@ export default function MapView({ nests = [], onNestSelect, onMapClick, onVisibl
 
         updateVisibleNests(nests);
     }, [nests]);
+
+    // 3b. Apply search focus & search radius overlay
+    useEffect(() => {
+        applyMapFocus(mapRef.current, focus);
+    }, [focus]);
+
+    useEffect(() => {
+        updateSearchOverlay(mapRef.current, searchPlace, searchRadius);
+    }, [searchPlace, searchRadius]);
 
     // 4. Update Indoor Level & Filter
     const handleLevelSelect = (level) => {
