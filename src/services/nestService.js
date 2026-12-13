@@ -1,5 +1,22 @@
+import {
+    getCachedNests,
+    saveCachedNests,
+    saveCachedNest,
+    deleteCachedNest,
+    getQueueJobs,
+    addQueueJob,
+    getCachedAmenity,
+    setCachedAmenity,
+    findNearestCachedAmenity,
+    saveCachedPOIs,
+    calculateDistanceMeters
+} from './db';
+import { getGridKey } from './overpassPreloadService';
+import { processSyncQueue } from './syncService';
+import { compressImageFile } from '../utils/imageUtils';
+import { isOverpassEnabled } from './settingsService';
+
 // Dynamically resolve the API base URL from the current server's origin.
-// This ensures the app works on any server without build-time configuration.
 export const API_BASE_URL = (() => {
     if (import.meta.env.VITE_API_BASE_URL) {
         return import.meta.env.VITE_API_BASE_URL;
@@ -8,66 +25,206 @@ export const API_BASE_URL = (() => {
     return `${protocol}//${host}/backend/api`;
 })();
 
-// Helper to build headers with token
-const getHeaders = (token) => {
-    const headers = { 'Content-Type': 'application/json' };
-    if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-    }
-    return headers;
-};
+// Wrapper around fetch to handle 401 Unauthorized globally and enforce timeout
+export const apiFetch = async (url, options = {}, timeoutMs = 15000) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const signal = options.signal || controller.signal;
 
-// Wrapper around fetch to handle 401 Unauthorized globally
-export const apiFetch = async (url, options = {}) => {
-    const response = await fetch(url, options);
-    if (response.status === 401) {
-        try {
-            const clone = response.clone();
-            const data = await clone.json();
-            if (data.error !== 'Incorrect current password' && data.error !== 'Invalid credentials') {
+    try {
+        const response = await fetch(url, { ...options, signal });
+        clearTimeout(timeoutId);
+        if (response.status === 401) {
+            try {
+                const clone = response.clone();
+                const data = await clone.json();
+                if (data.error !== 'Incorrect current password' && data.error !== 'Invalid credentials') {
+                    window.dispatchEvent(new Event('auth:unauthorized'));
+                }
+            } catch {
                 window.dispatchEvent(new Event('auth:unauthorized'));
             }
-        } catch (e) {
-            window.dispatchEvent(new Event('auth:unauthorized'));
+        }
+        return response;
+    } catch (err) {
+        clearTimeout(timeoutId);
+        if (err.name === 'AbortError') {
+            throw new Error(`Timeout nach ${Math.round(timeoutMs / 1000)}s`);
+        }
+        throw err;
+    }
+};
+
+/**
+ * Merges server nests with local cached changes and pending outbox queue jobs.
+ * This guarantees that locally created/modified nests and logs are never overwritten
+ * before the sync queue finishes uploading them to the server.
+ */
+export const mergeServerNestsWithQueue = (serverNests = [], cachedNests = [], queueJobs = []) => {
+    const nestMap = new Map();
+
+    // 1. Populate map with server nests
+    for (const sn of serverNests) {
+        nestMap.set(sn.id, { ...sn, logs: Array.isArray(sn.logs) ? [...sn.logs] : [] });
+    }
+
+    // 2. Preserve any local optimistic tempPhotoUrls
+    for (const cn of cachedNests) {
+        if (cn.tempPhotoUrl && nestMap.has(cn.id)) {
+            const nest = nestMap.get(cn.id);
+            if (!nest.photo_filename) {
+                nest.tempPhotoUrl = cn.tempPhotoUrl;
+            }
         }
     }
-    return response;
+
+    // 3. Replay pending queue jobs in FIFO order
+    for (const job of queueJobs) {
+        if (!job || !job.payload) continue;
+
+        switch (job.type) {
+            case 'CREATE_NEST': {
+                const newNest = job.payload;
+                if (newNest.id && !nestMap.has(newNest.id)) {
+                    nestMap.set(newNest.id, {
+                        ...newNest,
+                        logs: Array.isArray(newNest.logs) ? [...newNest.logs] : []
+                    });
+                }
+                break;
+            }
+
+            case 'DELETE_NEST': {
+                if (job.payload.id) {
+                    nestMap.delete(job.payload.id);
+                }
+                break;
+            }
+
+            case 'UPDATE_LOCATION': {
+                const { id, lat, lng } = job.payload;
+                if (id && nestMap.has(id)) {
+                    const nest = nestMap.get(id);
+                    nest.lat = lat;
+                    nest.lng = lng;
+                }
+                break;
+            }
+
+            case 'UPDATE_NAME': {
+                const { id, name } = job.payload;
+                if (id && nestMap.has(id)) {
+                    const nest = nestMap.get(id);
+                    nest.name = name;
+                }
+                break;
+            }
+
+            case 'ADD_LOG': {
+                const log = job.payload;
+                if (log.nest_id && nestMap.has(log.nest_id)) {
+                    const nest = nestMap.get(log.nest_id);
+                    if (!nest.logs) nest.logs = [];
+                    if (!nest.logs.some(l => l.id === log.id)) {
+                        nest.logs.unshift(log);
+                    }
+                }
+                break;
+            }
+
+            case 'DELETE_LOG': {
+                const logId = job.payload.id;
+                if (logId) {
+                    for (const nest of nestMap.values()) {
+                        if (nest.logs) {
+                            nest.logs = nest.logs.filter(l => l.id !== logId);
+                        }
+                    }
+                }
+                break;
+            }
+
+            case 'UPLOAD_PHOTO': {
+                const { nestId } = job.payload;
+                if (nestId && nestMap.has(nestId)) {
+                    const localCached = cachedNests.find(c => c.id === nestId);
+                    if (localCached?.tempPhotoUrl) {
+                        nestMap.get(nestId).tempPhotoUrl = localCached.tempPhotoUrl;
+                    }
+                }
+                break;
+            }
+
+            case 'DELETE_PHOTO': {
+                const { id } = job.payload;
+                if (id && nestMap.has(id)) {
+                    const nest = nestMap.get(id);
+                    nest.photo_filename = null;
+                    delete nest.tempPhotoUrl;
+                }
+                break;
+            }
+        }
+    }
+
+    return Array.from(nestMap.values());
 };
 
 export const loadNests = async (token) => {
+    // 1. Retrieve local cached nests from IndexedDB
+    const cached = await getCachedNests();
+    const queueJobs = await getQueueJobs();
+
+    // If offline, return cached nests immediately
+    if (!navigator.onLine) {
+        return cached;
+    }
+
     try {
-        const response = await apiFetch(`${API_BASE_URL}/get_nests.php`);
+        const response = await apiFetch(`${API_BASE_URL}/get_nests.php`, {}, 7000);
         if (!response.ok) throw new Error('Network response was not ok');
-        return await response.json();
+        const serverNests = await response.json();
+
+        // Merge server nests with any local temp photo URLs and pending queue jobs
+        const mergedNests = mergeServerNestsWithQueue(serverNests, cached, queueJobs);
+
+        // Save fresh merged data into IndexedDB
+        await saveCachedNests(mergedNests);
+
+        // Process pending outbox queue items in background
+        processSyncQueue(token);
+
+        return mergedNests;
     } catch (e) {
-        console.error("Could not load nests from API", e);
-        return [];
+        console.warn('Could not load nests from API, returning local IndexedDB cache', e);
+        processSyncQueue(token);
+        return cached;
     }
 };
 
 export const addNest = async (latlng, name, token) => {
     const newNest = {
         id: crypto.randomUUID(),
-        name: name,
+        name: name || `Nest ${latlng.lat.toFixed(4)}, ${latlng.lng.toFixed(4)}`,
         lat: latlng.lat,
         lng: latlng.lng,
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        logs: []
     };
 
-    try {
-        const response = await apiFetch(`${API_BASE_URL}/create_nest.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify(newNest)
-        });
-        if (!response.ok) throw new Error('Failed to create nest');
-        // The backend doesn't return the full nest, just success, so we return our local copy
-        newNest.logs = []; // initialize empty logs array for the UI
-        return newNest;
-    } catch (e) {
-        console.error("Could not save nest to API", e);
-        return null;
-    }
+    // 1. Optimistically save to local IndexedDB
+    await saveCachedNest(newNest);
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'CREATE_NEST',
+        payload: newNest
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return newNest;
 };
 
 export const addLogToNest = async (nestId, actionText, token) => {
@@ -78,122 +235,180 @@ export const addLogToNest = async (nestId, actionText, token) => {
         timestamp: new Date().toISOString()
     };
 
-    try {
-        const response = await apiFetch(`${API_BASE_URL}/add_log.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify(newLog)
-        });
-        if (!response.ok) throw new Error('Failed to add log');
-        return newLog;
-    } catch (e) {
-        console.error("Could not save log to API", e);
-        return null;
+    // 1. Optimistically update nest in local IndexedDB
+    const cachedNests = await getCachedNests();
+    const targetNest = cachedNests.find(n => n.id === nestId);
+    if (targetNest) {
+        if (!targetNest.logs) targetNest.logs = [];
+        targetNest.logs.unshift(newLog);
+        await saveCachedNest(targetNest);
     }
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'ADD_LOG',
+        payload: newLog
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return newLog;
 };
 
 export const deleteLogFromNest = async (logId, token) => {
-    try {
-        const response = await apiFetch(`${API_BASE_URL}/delete_log.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify({ id: logId })
-        });
-        if (!response.ok) {
-            const errorData = await response.text();
-            throw new Error(`Failed to delete log: ${response.status} - ${errorData}`);
+    // 1. Optimistically remove from local IndexedDB
+    const cachedNests = await getCachedNests();
+    for (const nest of cachedNests) {
+        if (nest.logs && nest.logs.some(l => l.id === logId)) {
+            nest.logs = nest.logs.filter(l => l.id !== logId);
+            await saveCachedNest(nest);
+            break;
         }
-        return true;
-    } catch (e) {
-        console.error("Could not delete log via API:", e.message);
-        return false;
     }
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'DELETE_LOG',
+        payload: { id: logId }
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return true;
 };
 
 export const uploadNestPhoto = async (nestId, photoFile, token) => {
-    const formData = new FormData();
-    formData.append('id', nestId);
-    formData.append('photo', photoFile);
+    // Compress and normalize to standard JPEG (max 1280px) to prevent iPhone/mobile camera upload failures
+    const imageBlob = await compressImageFile(photoFile, 1280, 1280, 0.82);
+    const tempUrl = URL.createObjectURL(imageBlob);
 
-    const headers = {};
-    if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
+    // 1. Optimistically store temp photo URL in local IndexedDB
+    const cachedNests = await getCachedNests();
+    const targetNest = cachedNests.find(n => n.id === nestId);
+    if (targetNest) {
+        targetNest.tempPhotoUrl = tempUrl;
+        await saveCachedNest(targetNest);
     }
-    // Do not set Content-Type to application/json or multipart/form-data here.
-    // fetch will automatically set it to multipart/form-data with the correct boundary when body is FormData.
 
-    try {
-        const response = await apiFetch(`${API_BASE_URL}/upload_nest_photo.php`, {
-            method: 'POST',
-            headers: headers,
-            body: formData
-        });
-        if (!response.ok) throw new Error('Failed to upload photo');
-        return await response.json();
-    } catch (e) {
-        console.error("Could not upload nest photo via API", e);
-        return null;
-    }
+    // 2. Always queue the job with compressed binary blob
+    await addQueueJob({
+        type: 'UPLOAD_PHOTO',
+        payload: { nestId },
+        photoBlob: imageBlob
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return {
+        success: true,
+        tempPhotoUrl: tempUrl,
+        photo_filename: null
+    };
 };
 
 export const deleteNest = async (nestId, token) => {
-    try {
-        await apiFetch(`${API_BASE_URL}/delete_nest.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify({ id: nestId })
-        });
-    } catch (e) {
-        console.error("Could not delete nest via API", e);
-    }
+    // 1. Optimistically delete from IndexedDB
+    await deleteCachedNest(nestId);
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'DELETE_NEST',
+        payload: { id: nestId }
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return true;
 };
 
 export const deleteNestPhoto = async (nestId, token) => {
-    try {
-        const response = await apiFetch(`${API_BASE_URL}/delete_nest_photo.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify({ id: nestId })
-        });
-        if (!response.ok) throw new Error('Failed to delete photo');
-        return await response.json();
-    } catch (e) {
-        console.error("Could not delete nest photo via API", e);
-        return null;
+    // 1. Optimistically remove photo from IndexedDB
+    const cachedNests = await getCachedNests();
+    const targetNest = cachedNests.find(n => n.id === nestId);
+    if (targetNest) {
+        targetNest.photo_filename = null;
+        delete targetNest.tempPhotoUrl;
+        await saveCachedNest(targetNest);
     }
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'DELETE_PHOTO',
+        payload: { id: nestId }
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return { success: true };
 };
 
 export const updateNestLocation = async (nestId, latlng, token) => {
-    try {
-        await apiFetch(`${API_BASE_URL}/update_nest.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify({ id: nestId, lat: latlng.lat, lng: latlng.lng })
-        });
-        return true;
-    } catch (e) {
-        console.error("Could not update nest location via API", e);
-        return false;
+    // 1. Optimistically update in local IndexedDB
+    const cachedNests = await getCachedNests();
+    const targetNest = cachedNests.find(n => n.id === nestId);
+    if (targetNest) {
+        targetNest.lat = latlng.lat;
+        targetNest.lng = latlng.lng;
+        await saveCachedNest(targetNest);
     }
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'UPDATE_LOCATION',
+        payload: { id: nestId, lat: latlng.lat, lng: latlng.lng }
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return true;
 };
 
 export const updateNestName = async (nestId, name, token) => {
-    try {
-        const response = await apiFetch(`${API_BASE_URL}/update_nest_name.php`, {
-            method: 'POST',
-            headers: getHeaders(token),
-            body: JSON.stringify({ id: nestId, name })
-        });
-        if (!response.ok) throw new Error('Failed to update nest name');
-        return true;
-    } catch (e) {
-        console.error("Could not update nest name via API", e);
-        return false;
+    // 1. Optimistically update in local IndexedDB
+    const cachedNests = await getCachedNests();
+    const targetNest = cachedNests.find(n => n.id === nestId);
+    if (targetNest) {
+        targetNest.name = name;
+        await saveCachedNest(targetNest);
     }
+
+    // 2. Always put into sync queue
+    await addQueueJob({
+        type: 'UPDATE_NAME',
+        payload: { id: nestId, name }
+    });
+
+    // 3. Process queue sequentially in background
+    processSyncQueue(token);
+
+    return true;
 };
 
+/**
+ * Spatial Overpass query with IndexedDB cache and offline fallback
+ */
 export const fetchNearestAmenityName = async (lat, lng) => {
-    const radius = 50; // Search within 50 meters
+    const gridKey = getGridKey(lat, lng);
+
+    // 1. Check local spatial cache in IndexedDB (nearest POI within 30m, address within 50m)
+    const cachedPOI = await findNearestCachedAmenity(lat, lng, 30, 50);
+    if (cachedPOI) {
+        return cachedPOI;
+    }
+
+    // 2. If Overpass is disabled or offline, check fallback cache or return clean coordinates fallback immediately
+    if (!isOverpassEnabled() || !navigator.onLine) {
+        const cachedFallback = await getCachedAmenity(gridKey);
+        return cachedFallback || `Nest ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+    }
+
+    const radius = 50; // Overpass query bounding radius (meters)
     const query = `
         [out:json][timeout:10];
         (
@@ -204,6 +419,24 @@ export const fetchNearestAmenityName = async (lat, lng) => {
             node["shop"]["name"](around:${radius},${lat},${lng});
             way["shop"]["name"](around:${radius},${lat},${lng});
             relation["shop"]["name"](around:${radius},${lat},${lng});
+
+            node["tourism"]["name"](around:${radius},${lat},${lng});
+            way["tourism"]["name"](around:${radius},${lat},${lng});
+            relation["tourism"]["name"](around:${radius},${lat},${lng});
+
+            node["leisure"]["name"](around:${radius},${lat},${lng});
+            way["leisure"]["name"](around:${radius},${lat},${lng});
+            relation["leisure"]["name"](around:${radius},${lat},${lng});
+
+            node["historic"]["name"](around:${radius},${lat},${lng});
+            way["historic"]["name"](around:${radius},${lat},${lng});
+            relation["historic"]["name"](around:${radius},${lat},${lng});
+
+            node["railway"]["name"](around:${radius},${lat},${lng});
+            way["railway"]["name"](around:${radius},${lat},${lng});
+            node["public_transport"]["name"](around:${radius},${lat},${lng});
+            way["public_transport"]["name"](around:${radius},${lat},${lng});
+            node["highway"="bus_stop"]["name"](around:${radius},${lat},${lng});
             
             node["addr:housenumber"]["addr:street"](around:${radius},${lat},${lng});
             way["addr:housenumber"]["addr:street"](around:${radius},${lat},${lng});
@@ -211,80 +444,126 @@ export const fetchNearestAmenityName = async (lat, lng) => {
         out center;
     `;
 
-    const overpassEndpoints = [
-        'https://overpass-api.de/api/interpreter',
-        'https://lz4.overpass-api.de/api/interpreter',
-        'https://z.overpass-api.de/api/interpreter',
-        'https://overpass.kumi.systems/api/interpreter',
-        'https://overpass.openstreetmap.fr/api/interpreter'
-    ].sort(() => Math.random() - 0.5);
-
     let data = null;
-    let fallbackSuccess = false;
 
-    for (const endpoint of overpassEndpoints) {
-        try {
-            const response = await fetch(endpoint, {
-                method: 'POST',
-                headers: {
-                    'Accept': 'application/json'
-                },
-                body: query
-            });
+    // 1. Try our server-side proxy first (prevents CORS, 406 blocks, and mirror failures)
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-            if (response.ok) {
-                data = await response.json();
-                fallbackSuccess = true;
-                break; // Break the loop on success
-            } else if (response.status === 429) {
-                console.warn(`Overpass API ${endpoint} rate limited (429). Trying next instance...`);
-            } else {
-                console.warn(`Overpass API ${endpoint} returned ${response.status}. Trying next instance...`);
+        const response = await fetch(`${API_BASE_URL}/overpass.php`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: 'data=' + encodeURIComponent(query),
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+
+        if (response.ok) {
+            data = await response.json();
+        }
+    } catch {
+        // Fallback to direct mirrors below
+    }
+
+    // 2. Direct mirror fallback if backend proxy was unreachable
+    if (!data || !data.elements || data.elements.length === 0) {
+        const fallbackEndpoints = [
+            'https://overpass-api.de/api/interpreter',
+            'https://lz4.overpass-api.de/api/interpreter',
+            'https://z.overpass-api.de/api/interpreter'
+        ];
+
+        for (const endpoint of fallbackEndpoints) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+                const response = await fetch(`${endpoint}?data=${encodeURIComponent(query)}`, {
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+
+                if (response.ok) {
+                    const parsed = await response.json();
+                    if (parsed && Array.isArray(parsed.elements) && parsed.elements.length > 0) {
+                        data = parsed;
+                        break;
+                    }
+                }
+            } catch {
+                // try next endpoint
             }
-        } catch (error) {
-            console.warn(`Overpass API ${endpoint} failed. Trying next instance...`, error);
         }
     }
 
-    if (!fallbackSuccess || !data) {
-        console.error("All Overpass Overpass endpoints failed or returned no data.");
-        return null;
+    if (!data || !data.elements) {
+        return `Nest ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
     }
 
     try {
+        if (data?.elements && data.elements.length > 0) {
+            let closestNamedNode = null;
+            let minNamedDist = Infinity;
+            let closestAddressNode = null;
+            let minAddressDist = Infinity;
 
-        if (data && data.elements && data.elements.length > 0) {
-            let closestNode = null;
-            let minDistance = Infinity;
+            const NAMED_RADIUS_METERS = 30; // Max 30m for named POIs
+            const ADDRESS_RADIUS_METERS = 50;
 
             data.elements.forEach(element => {
                 const elLat = element.lat || element.center?.lat;
                 const elLng = element.lon || element.center?.lon;
 
                 if (elLat && elLng) {
-                    // Simple Euclidean distance for local comparison (accurate enough for short distances)
-                    const dist = Math.sqrt(Math.pow(elLat - lat, 2) + Math.pow(elLng - lng, 2));
-                    if (dist < minDistance) {
-                        minDistance = dist;
-                        closestNode = element;
+                    const distMeters = calculateDistanceMeters(lat, lng, elLat, elLng);
+
+                    if (element.tags?.name) {
+                        if (distMeters <= NAMED_RADIUS_METERS && distMeters < minNamedDist) {
+                            minNamedDist = distMeters;
+                            closestNamedNode = element;
+                        }
+                    } else if (element.tags?.['addr:street'] && element.tags?.['addr:housenumber']) {
+                        if (distMeters <= ADDRESS_RADIUS_METERS && distMeters < minAddressDist) {
+                            minAddressDist = distMeters;
+                            closestAddressNode = element;
+                        }
                     }
                 }
             });
 
-            if (closestNode?.tags) {
-                // Priority 1: Named amenity or shop
-                if (closestNode.tags.name) {
-                    return closestNode.tags.name;
+            // Priority 1: Eigennamen von Geschäften/Einrichtungen (bis 30m)
+            // Priority 2: Reine Straßenadresse als Fallback (bis 50m)
+            const chosenNode = closestNamedNode || closestAddressNode;
+
+            if (chosenNode?.tags) {
+                let resolvedName = null;
+                if (chosenNode.tags.name) {
+                    resolvedName = chosenNode.tags.name;
+                } else if (chosenNode.tags['addr:street'] && chosenNode.tags['addr:housenumber']) {
+                    resolvedName = `${chosenNode.tags['addr:street']} ${chosenNode.tags['addr:housenumber']}`;
                 }
-                // Priority 2: Address (Street + Housenumber)
-                if (closestNode.tags['addr:street'] && closestNode.tags['addr:housenumber']) {
-                    return `${closestNode.tags['addr:street']} ${closestNode.tags['addr:housenumber']}`;
+
+                if (resolvedName) {
+                    // Save in local spatial cache and POI cache
+                    await setCachedAmenity(gridKey, resolvedName);
+                    const elLat = chosenNode.lat || chosenNode.center?.lat || lat;
+                    const elLng = chosenNode.lon || chosenNode.center?.lon || lng;
+                    await saveCachedPOIs([{
+                        id: chosenNode.id,
+                        name: resolvedName,
+                        isNamed: !!chosenNode.tags?.name,
+                        lat: elLat,
+                        lng: elLng,
+                        type: 'poi'
+                    }], [gridKey]);
+
+                    return resolvedName;
                 }
             }
         }
-        return null;
-    } catch (error) {
-        console.error("OSM Overpass query failed:", error);
-        return null;
+        return `Nest ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+    } catch {
+        return `Nest ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
     }
 };

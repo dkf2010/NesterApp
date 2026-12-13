@@ -10,6 +10,7 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+dev-dist
 *.local
 
 # Environment variables
@@ -30,3 +31,6 @@ dist-ssr
 
 # Sync scripts
 sync_www.command
+
+# Backend cache
+backend/cache/

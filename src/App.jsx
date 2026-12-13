@@ -11,8 +11,11 @@ import ChangePasswordScreen from './screens/ChangePasswordScreen';
 import UserManagementScreen from './screens/UserManagementScreen';
 import AdminLogsScreen from './screens/AdminLogsScreen';
 import { loadNests, addNest, addLogToNest, deleteNest, updateNestLocation, updateNestName, fetchNearestAmenityName } from './services/nestService';
+import { subscribeSyncStatus } from './services/syncService';
+import { getCachedNests } from './services/db';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
-import { LogOut, KeyRound, Users, Egg, ScrollText, Search } from 'lucide-react';
+import SyncQueueModal from './components/SyncQueueModal';
+import { LogOut, KeyRound, Users, Egg, ScrollText, WifiOff, RefreshCw, CloudUpload, Settings, Search } from 'lucide-react';
 import { getNestStatus } from './nestStatus';
 import './App.css';
 
@@ -71,19 +74,41 @@ function AuthenticatedApp() {
   const [showUserManagement, setShowUserManagement] = useState(false);
   const [showAdminLogs, setShowAdminLogs] = useState(false);
   const [showStats, setShowStats] = useState(false);
+  const [showQueueModal, setShowQueueModal] = useState(false);
+  const [queueModalTab, setQueueModalTab] = useState('settings');
+  const [syncStatus, setSyncStatus] = useState({ isSyncing: false, pendingCount: 0, isOnline: navigator.onLine });
   const [showSearch, setShowSearch] = useState(false);
   const searchButton = useRef(null);
 
   // Helper to refresh data from server
   const refreshNests = async () => {
     const data = await loadNests(token);
-    setNests(data);
+    if (data) setNests(data);
   };
+
+  // Subscribe to offline/sync status
+  useEffect(() => {
+    const unsubscribe = subscribeSyncStatus((status) => {
+      setSyncStatus(status);
+    });
+
+    const handleSyncCompleted = () => {
+      loadNests(token).then(data => {
+        if (data) setNests(data);
+      });
+    };
+    window.addEventListener('sync:completed', handleSyncCompleted);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('sync:completed', handleSyncCompleted);
+    };
+  }, [token]);
 
   useEffect(() => {
     let active = true;
     loadNests(token).then(data => {
-      if (active) setNests(data);
+      if (active && data) setNests(data);
     });
     return () => { active = false; };
   }, [token]);
@@ -92,6 +117,7 @@ function AuthenticatedApp() {
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
+        if (showQueueModal) setShowQueueModal(false);
         if (showStats) setShowStats(false);
         if (selectedNest) setSelectedNest(null);
         if (showAdminLogs) setShowAdminLogs(false);
@@ -104,7 +130,7 @@ function AuthenticatedApp() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showStats, selectedNest, showAdminLogs, showUserManagement, showChangePassword, isAddingMode, movingNest]);
+  }, [showQueueModal, showStats, selectedNest, showAdminLogs, showUserManagement, showChangePassword, isAddingMode, movingNest]);
 
   // Calculate eggs swapped today for visible nests
   const todayStr = new Date().toLocaleDateString('de-DE');
@@ -222,24 +248,24 @@ function AuthenticatedApp() {
     const success = await updateNestName(nestId, newName, token);
     if (success) {
       await refreshNests();
-      const updatedData = await loadNests(token);
-      const updatedNest = updatedData.find(n => n.id === nestId);
-      setSelectedNest(updatedNest);
+      const cached = await getCachedNests();
+      const updatedNest = cached.find(n => n.id === nestId);
+      if (updatedNest) setSelectedNest(updatedNest);
     }
   };
 
   const handlePhotoUploaded = async (nestId) => {
     await refreshNests();
-    const updatedData = await loadNests(token);
-    const updatedNest = updatedData.find(n => n.id === nestId);
-    setSelectedNest(updatedNest);
+    const cached = await getCachedNests();
+    const updatedNest = cached.find(n => n.id === nestId);
+    if (updatedNest) setSelectedNest(updatedNest);
   };
 
   const handleLogDeleted = async (nestId) => {
     await refreshNests();
-    const updatedData = await loadNests(token);
-    const updatedNest = updatedData.find(n => n.id === nestId);
-    setSelectedNest(updatedNest);
+    const cached = await getCachedNests();
+    const updatedNest = cached.find(n => n.id === nestId);
+    if (updatedNest) setSelectedNest(updatedNest);
   };
 
   const handleDeleteRequest = async (nestId) => {
@@ -279,6 +305,7 @@ function AuthenticatedApp() {
 
   const openSearch = () => {
     setShowStats(false);
+    setShowQueueModal(false);
     setShowChangePassword(false);
     setShowUserManagement(false);
     setShowAdminLogs(false);
@@ -345,8 +372,60 @@ function AuthenticatedApp() {
               >
                 <KeyRound size={20} />
               </button>
+              <button
+                className="app-header-button"
+                onClick={() => {
+                  setQueueModalTab('settings');
+                  setShowQueueModal(true);
+                }}
+                aria-label="Einstellungen & Lokaler Speicher"
+                title="Einstellungen, Speicher & Warteschlange"
+              >
+                <Settings size={20} />
+              </button>
             </div>
-            <h1 onClick={() => setShowStats(!showStats)} style={{ cursor: 'pointer' }}>NesterApp</h1>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flex: 1, justifyContent: 'center' }}>
+              <h1 onClick={() => setShowStats(!showStats)} style={{ cursor: 'pointer', margin: 0 }}>NesterApp</h1>
+              {!syncStatus.isOnline && (
+                <button
+                  className="sync-badge offline"
+                  onClick={() => {
+                    setQueueModalTab('queue');
+                    setShowQueueModal(true);
+                  }}
+                  title="Offline: Warteschlange ansehen"
+                >
+                  <WifiOff size={14} />
+                  {syncStatus.pendingCount > 0 ? `${syncStatus.pendingCount}` : ''}
+                </button>
+              )}
+              {syncStatus.isOnline && syncStatus.isSyncing && (
+                <button
+                  className="sync-badge syncing"
+                  onClick={() => {
+                    setQueueModalTab('queue');
+                    setShowQueueModal(true);
+                  }}
+                  title="Synchronisiere: Warteschlange ansehen"
+                >
+                  <RefreshCw size={14} className="spin-icon" />
+                  {syncStatus.pendingCount > 0 ? `${syncStatus.pendingCount}` : ''}
+                </button>
+              )}
+              {syncStatus.isOnline && !syncStatus.isSyncing && syncStatus.pendingCount > 0 && (
+                <button
+                  className="sync-badge pending"
+                  onClick={() => {
+                    setQueueModalTab('queue');
+                    setShowQueueModal(true);
+                  }}
+                  title="Warteschlange ansehen und verwalten"
+                >
+                  <CloudUpload size={14} />
+                  {syncStatus.pendingCount}
+                </button>
+              )}
+            </div>
             <div className="app-header-tools">
               <button ref={searchButton} className="app-header-button" onClick={openSearch} aria-label="Suche öffnen">
                 <Search size={20} />
@@ -358,6 +437,13 @@ function AuthenticatedApp() {
           </>
         )}
       </header>
+
+      {showQueueModal && (
+        <SyncQueueModal
+          initialTab={queueModalTab}
+          onClose={() => setShowQueueModal(false)}
+        />
+      )}
 
       {showChangePassword && (
         <div style={{ position: 'absolute', top: '70px', left: '50%', transform: 'translateX(-50%)', zIndex: 1000, width: '90%', maxWidth: '400px' }}>
