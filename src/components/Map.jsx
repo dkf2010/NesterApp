@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react';
-import { MapContainer, TileLayer, Marker, useMapEvents, useMap } from 'react-leaflet';
+import { useState, useEffect, useEffectEvent, useCallback } from 'react';
+import { MapContainer, TileLayer, Marker, Circle, CircleMarker, useMapEvents, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { LocateFixed } from 'lucide-react';
+import { getNestStatus } from '../nestStatus';
 
 // Fix for default Leaflet icon paths in React
 delete L.Icon.Default.prototype._getIconUrl;
@@ -13,17 +14,15 @@ L.Icon.Default.mergeOptions({
 });
 
 // A custom map event handler for capturing clicks and map bounds
-function MapInteraction({ onMapClick, nests, onVisibleNestsChange }) {
+function MapInteraction({ onMapClick, nests, onVisibleNestsChange, focus }) {
     const map = useMap();
 
-    const updateVisibleNests = () => {
+    const updateVisibleNests = useCallback(() => {
         if (!onVisibleNestsChange || !nests) return;
         const bounds = map.getBounds();
         const visible = nests.filter(nest => bounds.contains([nest.lat, nest.lng]));
-        // Make sure we only update if the count or IDs actually changed to prevent infinite loops (simplified check)
-        // Just calling it every move/zoom is usually fine, React batches it
         onVisibleNestsChange(visible);
-    };
+    }, [map, nests, onVisibleNestsChange]);
 
     useMapEvents({
         click: (e) => {
@@ -37,24 +36,28 @@ function MapInteraction({ onMapClick, nests, onVisibleNestsChange }) {
         // Slight delay to ensure map has its final size after mounting
         const timeoutId = setTimeout(updateVisibleNests, 300);
         return () => clearTimeout(timeoutId);
-    }, [nests, map]);
+    }, [updateVisibleNests]);
+
+    useEffect(() => {
+        if (!focus) return;
+        const center = L.latLng(focus.lat, focus.lng);
+        if (focus.radius) {
+            map.fitBounds(center.toBounds(2 * focus.radius), {
+                paddingTopLeft: [16, 120],
+                paddingBottomRight: [16, 55],
+                animate: false
+            });
+        } else {
+            map.setView(center, Math.max(map.getZoom(), 17), { animate: false });
+        }
+    }, [focus, map]);
 
     return null;
 }
 
 // Map colors to actions
 const getMarkerColor = (nest) => {
-    if (!nest.logs || nest.logs.length === 0) return '#3b82f6'; // Blue for new nest
-
-    // Find the latest action that actually changes the nest status
-    const statusLog = nest.logs.find(log =>
-        !log.action.startsWith('Name geändert zu') &&
-        !log.action.startsWith('Nest angelegt') &&
-        !log.action.startsWith('Foto hinzugefügt') &&
-        !log.action.startsWith('Foto gelöscht')
-    );
-
-    const latestAction = statusLog ? statusLog.action : 'Neues Nest';
+    const latestAction = getNestStatus(nest);
 
     if (latestAction.startsWith('Taubeneier gegen Kunststoffeier getauscht')) return '#22c55e'; // Green
     if (latestAction.startsWith('Kunststoffeier werden bebrütet')) return '#eab308'; // Yellow
@@ -84,10 +87,13 @@ const createCustomIcon = (color, isLoading = false) => {
 };
 
 // Control for localizing user
-function LocateUserControl() {
+function LocateUserControl({ focus }) {
     const map = useMap();
     const [locating, setLocating] = useState(false);
     const [position, setPosition] = useState(null);
+    const centerOnFirstFix = useEffectEvent(latlng => {
+        if (!focus) map.flyTo(latlng, 15, { animate: false });
+    });
 
     useEffect(() => {
         let hasSetInitialView = false;
@@ -98,11 +104,11 @@ function LocateUserControl() {
 
             // On the very first location fix after load, center the map
             if (!hasSetInitialView) {
-                map.flyTo(e.latlng, 15, { animate: false });
+                centerOnFirstFix(e.latlng);
                 hasSetInitialView = true;
             }
         };
-        const handleLocationError = (e) => {
+        const handleLocationError = () => {
             setLocating(false);
         };
 
@@ -140,7 +146,7 @@ function LocateUserControl() {
 
     return (
         <>
-            <div className="leaflet-top leaflet-right" style={{ top: 'calc(env(safe-area-inset-top, 20px) + 60px)', right: '10px' }}>
+            <div className="leaflet-top leaflet-right map-location-control">
                 <div className="leaflet-control leaflet-bar" style={{ border: 'none', boxShadow: 'var(--shadow-md)', borderRadius: 'var(--radius-md)' }}>
                     <a
                         href="#"
@@ -170,7 +176,7 @@ function LocateUserControl() {
     );
 }
 
-export default function Map({ nests, onNestSelect, onMapClick, onVisibleNestsChange }) {
+export default function Map({ nests, focus, searchPlace, searchRadius, onNestSelect, onMapClick, onVisibleNestsChange }) {
     // Center of Hamburg as default if location is unavailable
     const defaultCenter = [53.5511, 9.9937];
 
@@ -189,8 +195,17 @@ export default function Map({ nests, onNestSelect, onMapClick, onVisibleNestsCha
                 maxNativeZoom={19}
             />
 
-            <LocateUserControl />
-            <MapInteraction onMapClick={onMapClick} nests={nests} onVisibleNestsChange={onVisibleNestsChange} />
+            <LocateUserControl focus={focus} />
+            <MapInteraction onMapClick={onMapClick} nests={nests} onVisibleNestsChange={onVisibleNestsChange} focus={focus} />
+
+            {searchPlace && (
+                <>
+                    <Circle center={[searchPlace.lat, searchPlace.lng]} radius={searchRadius}
+                        pathOptions={{ color: '#2563eb', weight: 2, fillOpacity: 0.06 }} interactive={false} />
+                    <CircleMarker center={[searchPlace.lat, searchPlace.lng]} radius={5}
+                        pathOptions={{ color: '#2563eb', fillOpacity: 1 }} interactive={false} />
+                </>
+            )}
 
             {/* Render existing Nests */}
             {nests.map((nest) => (
